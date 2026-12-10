@@ -63,10 +63,30 @@ npm run build
 
 ## 约定
 
-- 所有模块共享 `frontend/src/views/WorkbenchView.vue|tsx`，读写统一走
+- 所有模块共享 `frontend/src/views/WorkbenchView.vue`，读写统一走
   `frontend/src/api/local-service.ts`。
 - 字段、状态、动作与流转目标集中在 `frontend/src/data/modules.ts`；示例数据在
   `frontend/src/data/seed.ts`。
 - 状态流转由 `local-service.ts` 统一落盘，模块级字段校验和动作规则在
   `frontend/src/domain/<模块>.ts`，共享页面不写业务判断。
 - 想回到初始数据：清掉浏览器里 `build-trace-desk:entries` 这一项，或调用 `resetModule(模块)`。
+
+## 业务处理能力的装载边界
+
+- 概览页（`/`）只装载统计所需的数据层与模块元数据（`src/api/overview-service.ts`），
+  不请求 `WorkbenchView`，也不请求任何 `src/domain/<模块>.ts`（生产构建对应
+  `assets/cap-<模块>-*.js` 分包）。
+- 每个模块的领域规则由 `src/domain/capability-loader.ts` 按模块键动态 `import()`：
+  直达 `/:moduleKey` 或从概览表格/侧栏跳入时，只装载该次入口对应的能力块；
+  同一模块并发装载去重，成功结果按模块缓存，回到该模块可继续处理既有记录。
+- `WorkbenchView` 路由组件本身也是懒加载块；组件按路由路径重建并带代际/卸载防护，
+  较早模块迟到的资源结算后不会触碰当前模块，更不会把未登记的操作投递到其他模块。
+- 能力资源失败时，模块页展示 `data-testid="capability-state"`（`data-state="error"`）
+  的失败核对条与 `data-testid="capability-retry"`（重新加载入口）；已受理数据仍以
+  `build-trace-desk:entries` 为准并继续展示。浏览器恢复后重新加载页面即可按实际
+  已受理的登记继续（浏览器会缓存失败的动态导入 URL，同文档重试同一资源不可靠，
+  因此入口内的重试走整页重载）。
+- 每次成功落盘的登记/流转会追加到 `build-trace-desk:acceptance` 受理台账；
+  多个页面/标签页共享同一来源数据，并通过 `storage` 事件互相刷新核对。
+- `/desk.html` 现场简报是独立 HTML 入口（`desk.js` + `bulletin.js`），
+  与工作台的装载边界互不影响，行为保持不变。

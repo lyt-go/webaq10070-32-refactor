@@ -1,7 +1,12 @@
 import { MODULE_BY_KEY } from '@/data/modules'
 import { allRows, listRows, resetRows, saveRows } from '@/data/local-store'
+import { appendAcceptance } from '@/data/acceptance-log'
 import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult } from '@/data/types'
-import { domainFor } from '@/domain'
+import type { ModuleCapability } from '@/domain/contract'
+
+// 概览统计能力已拆到 overview-service，这里再转出，保持既有导入路径可用。
+export { loadOverview, generateCrossModuleReport } from './overview-service'
+export type { CrossModuleReport, CrossModuleModuleStat } from './overview-service'
 
 // 会写进数据的「往回走」动作：命中就把这条记录标成异常态，看板上能一眼看出来。
 const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚']
@@ -29,9 +34,17 @@ export function listEntries(key: string, filters: Record<string, string> = {}): 
   return { items: matched, total: matched.length, page: 1, size: matched.length }
 }
 
-export function createEntry(key: string, values: Record<string, string>): ActionResult {
+/**
+ * 申请登记：校验规则来自本次入口已装载的模块处理能力（rules），
+ * 落盘成功后才写入受理台账——与重构前的登记结果完全一致。
+ */
+export function createEntry(
+  key: string,
+  values: Record<string, string>,
+  rules: ModuleCapability,
+): ActionResult {
   const meta = moduleMeta(key)
-  const missing = domainFor(key).validate(values)
+  const missing = rules.validate(values)
   if (missing.length) {
     return { ok: false, message: `缺少必填字段：${missing.join('、')}` }
   }
@@ -45,12 +58,30 @@ export function createEntry(key: string, values: Record<string, string>): Action
     abnormal: false,
   }
   saveRows(key, [...rows, entry])
-  return { ok: true, message: `${meta.entity}已登记` }
+  const message = `${meta.entity}已登记`
+  appendAcceptance({
+    moduleKey: key,
+    kind: 'register',
+    rowId: id,
+    status: entry.status,
+    message,
+  })
+  return { ok: true, message }
 }
 
-export function runAction(key: string, id: number, action: string): ActionResult {
+/**
+ * 状态流转：动作目标规则同样由当前入口装载的模块能力提供。
+ * 函数只针对显式传入的 key 读写，不存在全局当前模块，
+ * 因此快速切换时迟到的其他模块资源不会把操作写到别的模块。
+ */
+export function runAction(
+  key: string,
+  id: number,
+  action: string,
+  rules: ModuleCapability,
+): ActionResult {
   const meta = moduleMeta(key)
-  const target = domainFor(key).actionTarget(action)
+  const target = rules.actionTarget(action)
   if (!target) {
     return { ok: false, message: `${meta.entity}没有登记「${action}」这个动作` }
   }
@@ -76,7 +107,16 @@ export function runAction(key: string, id: number, action: string): ActionResult
   const next = [...rows]
   next[index] = updated
   saveRows(key, next)
-  return { ok: true, message: `${meta.entity}已${action}，当前状态「${target}」` }
+  const message = `${meta.entity}已${action}，当前状态「${target}」`
+  appendAcceptance({
+    moduleKey: key,
+    kind: 'action',
+    action,
+    rowId: id,
+    status: target,
+    message,
+  })
+  return { ok: true, message }
 }
 
 export function resetModule(key: string): PageResult {
@@ -100,7 +140,7 @@ export function exportEntries(
   for (const row of filterRows(listRows(key), filters)) {
     lines.push([row.id, ...meta.fields.map((field) => row[field] ?? ''), row.status].map(csvCell).join(','))
   }
-  return { filename: `${meta.key}.csv`, content: `\uFEFF${lines.join('\n')}` }
+  return { filename: `${meta.key}.csv`, content: '﻿' + lines.join('\n') }
 }
 
 export function downloadEntries(key: string, filters: Record<string, string> = {}): void {
@@ -114,26 +154,6 @@ export function downloadEntries(key: string, filters: Record<string, string> = {
   anchor.click()
   document.body.removeChild(anchor)
   URL.revokeObjectURL(url)
-}
-
-export function loadOverview(): OverviewResult {
-  const rows = allRows()
-  const modules = [...MODULE_BY_KEY.values()].map((meta) => {
-    const entries = rows[meta.key] ?? []
-    return {
-      name: meta.name,
-      created: entries.length,
-      pending: entries.filter((row) => row.pending).length,
-      abnormal: entries.filter((row) => row.abnormal).length,
-    }
-  })
-  const cards = [
-    { label: '业务模块', value: modules.length },
-    { label: '登记总量', value: modules.reduce((sum, item) => sum + item.created, 0) },
-    { label: '待处理', value: modules.reduce((sum, item) => sum + item.pending, 0) },
-    { label: '异常量', value: modules.reduce((sum, item) => sum + item.abnormal, 0) },
-  ]
-  return { cards, modules }
 }
 
 // ===== JSON 导出与导入 =====
@@ -163,36 +183,22 @@ export function importFromJSON(jsonString: string, overwrite = false): ImportRes
   return { ok: true, message: `导入成功${imported}条，跳过${skipped}条`, imported, skipped }
 }
 // ===== 批量操作 =====
-export function batchConfirm(key: string): { processed: number; failed: number; errors: string[] } {
+export function batchConfirm(key: string, rules: ModuleCapability): { processed: number; failed: number; errors: string[] } {
   const rows = listRows(key).filter(r => r.status === '待确认'); let p = 0, f = 0; const errors: string[] = []
-  for (const row of rows) { const r = runAction(key, Number(row.id), '提交确认'); r.ok ? p++ : (f++, errors.push(`ID ${row.id}: ${r.message}`)) }
+  for (const row of rows) { const r = runAction(key, Number(row.id), '提交确认', rules); r.ok ? p++ : (f++, errors.push(`ID ${row.id}: ${r.message}`)) }
   return { processed: p, failed: f, errors }
 }
-export function batchRollback(key: string): { processed: number; failed: number; errors: string[] } {
+export function batchRollback(key: string, rules: ModuleCapability): { processed: number; failed: number; errors: string[] } {
   const rows = listRows(key).filter(r => r.status === '已确认'); let p = 0, f = 0; const errors: string[] = []
-  for (const row of rows) { const r = runAction(key, Number(row.id), '撤回记录'); r.ok ? p++ : (f++, errors.push(`ID ${row.id}: ${r.message}`)) }
+  for (const row of rows) { const r = runAction(key, Number(row.id), '撤回记录', rules); r.ok ? p++ : (f++, errors.push(`ID ${row.id}: ${r.message}`)) }
   return { processed: p, failed: f, errors }
 }
 export function cleanDrafts(key: string): { removed: number } {
   const r = listRows(key); saveRows(key, r.filter(row => row.status !== '草稿')); return { removed: r.filter(row => row.status === '草稿').length }
 }
-// ===== 跨模块综合报告 =====
-export type CrossModuleReport = { moduleStats: { key: string; name: string; total: number; confirmed: number; pending: number; abnormal: number }[]; totalEntries: number; totalConfirmed: number; totalPending: number; totalAbnormal: number; overallHealth: string }
-export function generateCrossModuleReport(): CrossModuleReport {
-  const rows = allRows(); const ms: CrossModuleReport['moduleStats'] = []
-  let te = 0, tc = 0, tp = 0, ta = 0
-  for (const [, meta] of MODULE_BY_KEY) {
-    const e = rows[meta.key] ?? []; const c = e.filter(r => r.status === '已确认').length
-    te += e.length; tc += c; tp += e.filter(r => r.pending).length; ta += e.filter(r => r.abnormal).length
-    ms.push({ key: meta.key, name: meta.name, total: e.length, confirmed: c, pending: e.filter(r => r.pending).length, abnormal: e.filter(r => r.abnormal).length })
-  }
-  const ar = te > 0 ? ta / te : 0; const cr = te > 0 ? tc / te : 0
-  let oh = '良好'; if (ar > 0.2) oh = '严重异常'; else if (ar > 0.1 || cr < 0.5) oh = '需关注'; else if (cr < 0.8) oh = '一般'
-  return { moduleStats: ms, totalEntries: te, totalConfirmed: tc, totalPending: tp, totalAbnormal: ta, overallHealth: oh }
-}
 // ===== 跨模块安全关联操作 =====
-export function confirmDepAndCheckVuln(depId: number): ActionResult {
-  const r = runAction('dep', depId, '确认清单'); if (!r.ok) return r
+export function confirmDepAndCheckVuln(depId: number, rules: ModuleCapability): ActionResult {
+  const r = runAction('dep', depId, '确认清单', rules); if (!r.ok) return r
   const depRows = listRows('dep'); const d = depRows.find(dr => Number(dr.id) === depId)
   if (!d) return { ok: true, message: '依赖清单已确认' }
   const pkg = String(d['包名'] ?? ''); const vulnRows = listRows('vuln')

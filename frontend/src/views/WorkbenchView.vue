@@ -15,14 +15,44 @@
         <button class="btn" data-testid="export-json" type="button" @click="exportJSON">
           导出JSON
         </button>
-        <button class="btn" data-testid="batch-confirm" type="button" @click="batchConfirmAll" :disabled="batchPending === 0">
+        <button class="btn" data-testid="batch-confirm" type="button" :disabled="batchPending === 0 || batchBusy" @click="batchConfirmAll">
           批量确认({{ batchPending }})
         </button>
-        <button class="btn ghost" data-testid="batch-rollback" type="button" @click="batchRollbackAll" :disabled="confirmedCount === 0">
+        <button class="btn ghost" data-testid="batch-rollback" type="button" :disabled="confirmedCount === 0 || batchBusy" @click="batchRollbackAll">
           批量撤回({{ confirmedCount }})
         </button>
       </div>
     </header>
+
+    <!-- 业务处理能力装载边界状态：每个模块入口只装载自己的领域能力。 -->
+    <div
+      class="cap-bar"
+      :class="`cap-bar--${capPhase}`"
+      data-testid="capability-state"
+      :data-state="capPhase"
+      :data-module-key="meta.key"
+      role="status"
+      aria-live="polite"
+    >
+      <template v-if="capPhase === 'loading'">
+        <span class="cap-spinner" aria-hidden="true"></span>
+        <span>正在装载「{{ meta.name }}」业务处理能力…</span>
+      </template>
+      <template v-else-if="capPhase === 'ready'">
+        <span class="cap-ok" aria-hidden="true">✓</span>
+        <span>「{{ meta.name }}」处理能力已就绪，登记与确认结果保存在本机。</span>
+      </template>
+      <template v-else>
+        <span class="cap-error-body" role="alert" data-testid="capability-error">
+          <strong>「{{ meta.name }}」处理能力资源准备失败</strong>
+          <span class="cap-error-detail">{{ capError }}</span>
+        </span>
+        <button class="btn cap-retry" data-testid="capability-retry" type="button" aria-label="重新加载当前模块入口与处理能力" @click="retryCapability">
+          重新加载
+        </button>
+        <span class="cap-hint">已实际受理的登记仍在本机，浏览器/网络恢复后可重新加载并继续核对与确认。</span>
+      </template>
+    </div>
 
     <details class="cross-module-panel" v-if="crossModuleData.length">
       <summary>跨模块关联数据</summary>
@@ -74,6 +104,7 @@
               class="link"
               type="button"
               :data-testid="`action-${row.id}-${action}`"
+              :disabled="actionBusy === `${row.id}:${action}`"
               @click="runAction(action, row)"
             >
               {{ action }}
@@ -106,13 +137,13 @@
 
     <footer class="page-foot">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
-      <span v-if="errorMessage" class="error-text">{{ errorMessage }}</span>
+      <span v-if="errorMessage" class="error-text" data-testid="workbench-error">{{ errorMessage }}</span>
     </footer>
   </section>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import {
   createEntry,
@@ -124,7 +155,9 @@ import {
   batchConfirm,
   batchRollback,
 } from '@/api/local-service'
-import { listRows } from '@/data/local-store'
+import { listRows, subscribeStore } from '@/data/local-store'
+import { loadCapability } from '@/domain/capability-loader'
+import type { ModuleCapability } from '@/domain/contract'
 import type { EntryRow } from '@/data/types'
 
 const props = defineProps<{ moduleKey: string }>()
@@ -212,22 +245,29 @@ function exportJSON() {
   try { downloadAllJSON() } catch (error) { errorMessage.value = error instanceof Error ? error.message : 'JSON导出失败' }
 }
 
+const batchBusy = ref(false)
 async function batchConfirmAll() {
   errorMessage.value = ''
+  batchBusy.value = true
   try {
-    const result = batchConfirm(meta.key)
+    const rules = await ensureCapability()
+    const result = batchConfirm(meta.key, rules)
     errorMessage.value = result.errors.length ? `批量确认：成功${result.processed}条，失败${result.failed}条` : `批量确认完成：处理${result.processed}条`
     await reload()
   } catch (error) { errorMessage.value = error instanceof Error ? error.message : '批量确认失败' }
+  finally { batchBusy.value = false }
 }
 
 async function batchRollbackAll() {
   errorMessage.value = ''
+  batchBusy.value = true
   try {
-    const result = batchRollback(meta.key)
+    const rules = await ensureCapability()
+    const result = batchRollback(meta.key, rules)
     errorMessage.value = result.errors.length ? `批量撤回：成功${result.processed}条，失败${result.failed}条` : `批量撤回完成：处理${result.processed}条`
     await reload()
   } catch (error) { errorMessage.value = error instanceof Error ? error.message : '批量撤回失败' }
+  finally { batchBusy.value = false }
 }
 
 function openCreate() {
@@ -240,7 +280,8 @@ async function submitCreate() {
   creating.value = true
   errorMessage.value = ''
   try {
-    const result = await createEntry(meta.key, createValues.value)
+    const rules = await ensureCapability()
+    const result = createEntry(meta.key, createValues.value, rules)
     if (!result.ok) throw new Error(result.message)
     showCreate.value = false
     await reload()
@@ -251,14 +292,21 @@ async function submitCreate() {
   }
 }
 
+const actionBusy = ref('')
 async function runAction(action: string, row: EntryRow) {
+  const busyKey = `${row.id}:${action}`
+  if (actionBusy.value) return
+  actionBusy.value = busyKey
   errorMessage.value = ''
   try {
-    const result = await applyAction(meta.key, Number(row.id), action)
+    const rules = await ensureCapability()
+    const result = applyAction(meta.key, Number(row.id), action, rules)
     if (!result.ok) throw new Error(result.message)
     await reload()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
+  } finally {
+    actionBusy.value = ''
   }
 }
 
@@ -276,5 +324,136 @@ async function reload() {
   }
 }
 
+// ===== 模块处理能力的装载与导航代际防护 =====
+// 路由使用 :key="$route.path"，切换模块时本组件实例会卸载；
+// 下面的 epoch/disposed 保证：较早模块迟到的资源结算后，不会再触碰
+// 当前（乙）模块的任何状态，更不会替乙提交操作。
+type CapabilityPhase = 'loading' | 'ready' | 'error'
+const capPhase = ref<CapabilityPhase>('loading')
+const capError = ref('')
+const capability = ref<ModuleCapability | null>(null)
+let disposed = false
+let prepareEpoch = 0
+let prepareTask: Promise<void> | null = null
+
+async function prepareCapability(): Promise<void> {
+  const epoch = ++prepareEpoch
+  capPhase.value = 'loading'
+  capError.value = ''
+  try {
+    const rules = await loadCapability(meta.key)
+    // 资源迟到时若已切换/重试，旧代际结果一律丢弃。
+    if (disposed || epoch !== prepareEpoch) return
+    capability.value = rules
+    capPhase.value = 'ready'
+  } catch (error) {
+    if (disposed || epoch !== prepareEpoch) return
+    capability.value = null
+    capPhase.value = 'error'
+    capError.value = error instanceof Error ? error.message : '业务处理能力资源加载失败'
+  }
+}
+
+function retryCapability() {
+  // 浏览器会按 URL 记住失败的动态导入记录：同一文档内对同一资源再次
+  // import 仍会直接失败（甚至不会重新发起请求）。资源恢复后的可靠恢复
+  // 方式是重新加载本入口——与需求中「重新加载后按实际已受理登记继续」
+  // 的路径一致；localStorage 中的受理数据不受影响。
+  window.location.reload()
+}
+
+/** 操作前等待本入口自己的能力就绪；失败时给出可核对的错误，且绝不写数据。 */
+function ensureCapability(): Promise<ModuleCapability> {
+  if (capability.value) return Promise.resolve(capability.value)
+  return (prepareTask ?? Promise.resolve()).then(() => {
+    if (capability.value) return capability.value
+    throw new Error(capError.value || '模块处理能力尚未就绪，请重新加载后再操作')
+  })
+}
+
+prepareTask = prepareCapability()
+
+// 另一个页面/标签页受理了同一数据时，刷新本入口列表用于各自核对。
+const unsubscribeStore = subscribeStore(() => {
+  void reload()
+})
+
 onMounted(reload)
+
+onBeforeUnmount(() => {
+  disposed = true
+  prepareEpoch += 1
+  unsubscribeStore()
+})
 </script>
+
+<style scoped>
+.cap-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--border, #cfdbd5);
+  border-radius: 8px;
+  background: #fff;
+  font-size: 13px;
+  color: var(--muted, #50665e);
+}
+.cap-bar--loading {
+  border-color: #c9d8f2;
+  background: #f5f8ff;
+  color: #274690;
+}
+.cap-bar--ready {
+  border-color: #cde7d6;
+  background: #f3faf5;
+  color: #1d6b3a;
+}
+.cap-bar--error {
+  border-color: #f0c4bf;
+  background: #fdf3f2;
+  color: #8a2b20;
+}
+.cap-spinner {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  display: inline-block;
+  animation: cap-spin 0.8s linear infinite;
+  flex: 0 0 auto;
+}
+@keyframes cap-spin {
+  to { transform: rotate(360deg); }
+}
+.cap-ok {
+  font-weight: 700;
+}
+.cap-error-body {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.cap-error-detail {
+  font-size: 12px;
+  color: #b42318;
+  word-break: break-all;
+}
+.cap-retry {
+  padding: 4px 12px;
+  font-size: 13px;
+  flex: 0 0 auto;
+}
+.cap-hint {
+  flex-basis: 100%;
+  font-size: 12px;
+  color: var(--muted, #50665e);
+}
+@media (prefers-reduced-motion: reduce) {
+  .cap-spinner { animation: none; }
+}
+</style>

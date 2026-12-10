@@ -24,7 +24,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { generateCrossModuleReport, type CrossModuleReport } from '@/api/local-service'
+import { generateCrossModuleReport, type CrossModuleReport } from '@/api/overview-service'
 
 const crossReport = ref<CrossModuleReport | null>(null)
 

@@ -29,9 +29,41 @@ function readStorage(): Record<string, EntryRow[]> {
 
 let cache: Record<string, EntryRow[]> | null = null
 
+// 跨页面（同一浏览器上下文的另一个标签页/窗口）写入时通知当前入口刷新，
+// 并丢弃内存缓存，避免后写的旧快照把别的模块刚受理的登记覆盖掉。
+type StoreListener = () => void
+const storeListeners = new Set<StoreListener>()
+let storageSyncInstalled = false
+
+function installStorageSync(): void {
+  if (storageSyncInstalled || typeof window === 'undefined') return
+  storageSyncInstalled = true
+  window.addEventListener('storage', (event) => {
+    if (event.key !== STORAGE_KEY) return
+    cache = null
+    for (const listener of storeListeners) {
+      try {
+        listener()
+      } catch {
+        // 单个订阅方失败不影响其他入口
+      }
+    }
+  })
+}
+
+/** 订阅底层数据变化（目前用于其他页面写入后的跨页刷新）。返回取消订阅函数。 */
+export function subscribeStore(listener: StoreListener): () => void {
+  installStorageSync()
+  storeListeners.add(listener)
+  return () => {
+    storeListeners.delete(listener)
+  }
+}
+
 export function allRows(): Record<string, EntryRow[]> {
   if (cache === null) {
     cache = readStorage()
+    installStorageSync()
   }
   return cache
 }
